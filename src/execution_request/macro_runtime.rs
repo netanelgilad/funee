@@ -1,17 +1,12 @@
-// Prototype implementation of macro execution runtime
-// This demonstrates the key concepts from STEP3_MACRO_EXECUTION.md
+// Macro execution runtime for bundle-time macro expansion
+// Executes macro functions with captured Closure arguments using deno_core
 
-use deno_core::{error::AnyError, Extension, FastString, JsRuntime, RuntimeOptions};
-use serde::{Deserialize, Serialize};
+use deno_core::{error::AnyError, op2, serde_json, FastString, JsRuntime, OpState, RuntimeOptions};
 use std::collections::HashMap;
-use std::rc::Rc;
-use swc_common::SourceMap;
-use swc_ecma_ast::Expr;
-use swc_ecma_codegen::{text_writer::JsWriter, Emitter};
 
-/// A closure = expression + its out-of-scope references
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Closure {
+/// A closure = expression code + its out-of-scope references
+#[derive(Debug, Clone)]
+pub struct MacroClosure {
     /// JS code representation of the expression
     pub expression: String,
     /// Map of local name -> (uri, export_name)
@@ -19,131 +14,135 @@ pub struct Closure {
 }
 
 /// Result from macro execution
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum MacroResult {
-    Simple {
-        closure: Closure,
-    },
-    WithDefinitions {
-        closure: Closure,
-        definitions: HashMap<(String, String), String>, // (uri, name) -> code
-    },
+#[derive(Debug, Clone)]
+pub struct MacroResult {
+    pub expression: String,
+    #[allow(dead_code)]
+    pub references: HashMap<String, (String, String)>,
 }
+
+/// Internal state for capturing macro results
+struct MacroState {
+    result: Option<String>,
+}
+
+#[op2(fast)]
+fn op_set_macro_result(state: &mut OpState, #[string] result: &str) {
+    let macro_state = state.borrow_mut::<MacroState>();
+    macro_state.result = Some(result.to_string());
+}
+
+deno_core::extension!(
+    funee_macro_ext,
+    ops = [op_set_macro_result],
+    state = |state| {
+        state.put(MacroState { result: None });
+    }
+);
 
 pub struct MacroRuntime {
     runtime: JsRuntime,
-    source_map: Rc<SourceMap>,
 }
 
 impl MacroRuntime {
-    pub fn new(source_map: Rc<SourceMap>) -> Self {
-        // Create deno_core runtime with macro helpers
-        let ext = Extension {
-            name: "funee_macros",
-            ..Default::default()
-        };
-
-        let mut runtime = JsRuntime::new(RuntimeOptions {
-            extensions: vec![ext],
+    pub fn new() -> Self {
+        let runtime = JsRuntime::new(RuntimeOptions {
+            extensions: vec![funee_macro_ext::init()],
             ..Default::default()
         });
 
-        // Load macro runtime helpers
-        let helpers = include_str!("./macro_helpers.js");
-        runtime
-            .execute_script("[funee:macro_helpers.js]", FastString::from(helpers))
-            .expect("Failed to initialize macro runtime");
-
-        Self {
-            runtime,
-            source_map,
-        }
+        Self { runtime }
     }
 
-    /// Execute a macro function with arguments
-    /// 
-    /// This is the core of Step 3: run a macro function during bundling
-    /// using the same deno_core runtime that executes the final bundle.
-    /// 
-    /// # Arguments
-    /// * `macro_fn_code` - The macro function as JS code (e.g., "(x) => ...")
-    /// * `args` - Vector of Closures representing the macro arguments
-    /// 
-    /// # Returns
-    /// MacroResult containing the transformed closure
-    pub async fn execute_macro(
+    /// Execute a macro function with arguments at bundle time
+    pub fn execute_macro(
         &mut self,
         macro_fn_code: &str,
-        args: Vec<Closure>,
+        args: Vec<MacroClosure>,
     ) -> Result<MacroResult, AnyError> {
-        // Serialize arguments to JSON
-        let args_json = serde_json::to_string(&args)?;
+        // Build arguments array as JS code
+        let args_code = args
+            .iter()
+            .map(|arg| {
+                let refs_entries: String = arg
+                    .references
+                    .iter()
+                    .map(|(k, (uri, name))| {
+                        format!(r#"["{}", {{ uri: "{}", name: "{}" }}]"#, k, uri, name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    r#"{{ expression: `{}`, references: new Map([{}]) }}"#,
+                    arg.expression.replace('`', "\\`").replace('$', "\\$"),
+                    refs_entries
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
 
-        // Build execution code that:
-        // 1. Defines the macro function
-        // 2. Deserializes arguments into Closure objects
-        // 3. Calls the macro with arguments
-        // 4. Serializes the result back to JSON
+        // Execute the macro and send result back via op
         let code = format!(
             r#"
-            (async () => {{
-                const macroFn = {macro_fn_code};
-                const argsData = {args_json};
-                const args = argsData.map(globalThis.__funee_deserialize_closure);
-                const result = macroFn(...args);
-                return globalThis.__funee_serialize_macro_result(result);
-            }})()
+            const __macro_fn = {macro_fn_code};
+            const __macro_args = [{args_code}];
+            const __macro_result = __macro_fn(...__macro_args);
+            // Serialize and send result back to Rust
+            const __result_json = JSON.stringify({{
+                expression: __macro_result.expression,
+                references: Object.fromEntries(__macro_result.references || new Map())
+            }});
+            Deno.core.ops.op_set_macro_result(__result_json);
             "#
         );
 
-        // Execute the macro
-        let result_value = self
-            .runtime
-            .execute_script("[funee:macro_exec]", FastString::from(code))?;
+        let js_code: FastString = code.into();
+        self.runtime
+            .execute_script("[funee:macro_exec]", js_code)?;
 
-        // Resolve the promise (macro execution might be async)
-        let result_promise = self.runtime.resolve_value(result_value).await?;
+        // Get the result from state
+        let result_str = {
+            let state = self.runtime.op_state();
+            let mut state = state.borrow_mut();
+            let macro_state = state.borrow_mut::<MacroState>();
+            macro_state.result.take().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::Other, "Macro did not produce a result")
+            })?
+        };
 
-        // Extract JSON string from V8 value
-        let scope = &mut self.runtime.handle_scope();
-        let local = v8::Local::new(scope, result_promise);
-        let result_json = serde_v8::from_v8::<String>(scope, local)?;
+        // Parse the JSON result
+        let parsed: serde_json::Value = serde_json::from_str(&result_str)?;
 
-        // Deserialize to MacroResult
-        let result: MacroResult = serde_json::from_str(&result_json)?;
-        Ok(result)
-    }
+        let expression = parsed["expression"]
+            .as_str()
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::Other, "Macro result missing expression")
+            })?
+            .to_string();
 
-    /// Convert AST Expr to JS code string
-    /// 
-    /// Used to serialize Rust AST into JS code that can be manipulated by macros
-    pub fn expr_to_code(&self, expr: &Expr) -> String {
-        let mut buf = vec![];
-        {
-            let mut emitter = Emitter {
-                cfg: Default::default(),
-                cm: self.source_map.clone(),
-                comments: None,
-                wr: JsWriter::new(self.source_map.clone(), "\n", &mut buf, None),
-            };
-            emitter
-                .emit_expr(expr)
-                .expect("Failed to emit expression");
+        let mut references = HashMap::new();
+        if let Some(refs_obj) = parsed["references"].as_object() {
+            for (key, val) in refs_obj {
+                let uri = val["uri"].as_str().unwrap_or("").to_string();
+                let name = val["name"].as_str().unwrap_or("").to_string();
+                references.insert(key.clone(), (uri, name));
+            }
         }
-        String::from_utf8(buf).expect("Invalid UTF-8 in generated code")
+
+        Ok(MacroResult {
+            expression,
+            references,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swc_common::{FilePathMapping, SourceMap};
 
-    #[tokio::test]
-    async fn test_execute_simple_macro() {
-        let cm = Rc::new(SourceMap::new(FilePathMapping::empty()));
-        let mut runtime = MacroRuntime::new(cm);
+    #[test]
+    fn test_execute_simple_macro() {
+        let mut runtime = MacroRuntime::new();
 
         // Simple macro that adds 1 to the expression
         let macro_fn = r#"
@@ -155,96 +154,73 @@ mod tests {
             }
         "#;
 
-        let arg = Closure {
+        let arg = MacroClosure {
             expression: "5".to_string(),
             references: HashMap::new(),
         };
 
-        let result = runtime.execute_macro(macro_fn, vec![arg]).await.unwrap();
-
-        match result {
-            MacroResult::Simple { closure } => {
-                assert_eq!(closure.expression, "(5) + 1");
-            }
-            _ => panic!("Expected Simple result"),
-        }
+        let result = runtime.execute_macro(macro_fn, vec![arg]).unwrap();
+        assert_eq!(result.expression, "(5) + 1");
     }
 
-    #[tokio::test]
-    async fn test_execute_macro_with_references() {
-        let cm = Rc::new(SourceMap::new(FilePathMapping::empty()));
-        let mut runtime = MacroRuntime::new(cm);
+    #[test]
+    fn test_execute_macro_preserves_references() {
+        let mut runtime = MacroRuntime::new();
 
-        // Macro that uses a reference
+        // Macro that passes through references
         let macro_fn = r#"
             (x) => {
-                const refs = new Map(x.references);
-                refs.set('helper', { uri: './utils.ts', name: 'add' });
                 return {
-                    expression: `helper(${x.expression}, 1)`,
+                    expression: `wrapped(${x.expression})`,
+                    references: x.references
+                };
+            }
+        "#;
+
+        let mut refs = HashMap::new();
+        refs.insert(
+            "foo".to_string(),
+            ("./utils.ts".to_string(), "foo".to_string()),
+        );
+
+        let arg = MacroClosure {
+            expression: "foo(1)".to_string(),
+            references: refs,
+        };
+
+        let result = runtime.execute_macro(macro_fn, vec![arg]).unwrap();
+        assert_eq!(result.expression, "wrapped(foo(1))");
+        assert_eq!(
+            result.references.get("foo"),
+            Some(&("./utils.ts".to_string(), "foo".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_execute_macro_with_multiple_args() {
+        let mut runtime = MacroRuntime::new();
+
+        // Macro that combines two expressions
+        let macro_fn = r#"
+            (a, b) => {
+                const refs = new Map([...a.references, ...b.references]);
+                return {
+                    expression: `(${a.expression}) + (${b.expression})`,
                     references: refs
                 };
             }
         "#;
 
-        let arg = Closure {
-            expression: "value".to_string(),
+        let arg1 = MacroClosure {
+            expression: "1".to_string(),
+            references: HashMap::new(),
+        };
+        let arg2 = MacroClosure {
+            expression: "2".to_string(),
             references: HashMap::new(),
         };
 
-        let result = runtime.execute_macro(macro_fn, vec![arg]).await.unwrap();
-
-        match result {
-            MacroResult::Simple { closure } => {
-                assert_eq!(closure.expression, "helper(value, 1)");
-                assert_eq!(
-                    closure.references.get("helper"),
-                    Some(&("./utils.ts".to_string(), "add".to_string()))
-                );
-            }
-            _ => panic!("Expected Simple result"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_recursive_macro_expansion() {
-        let cm = Rc::new(SourceMap::new(FilePathMapping::empty()));
-        let mut runtime = MacroRuntime::new(cm);
-
-        // First macro: addOne
-        let add_one_macro = r#"
-            (x) => ({
-                expression: `(${x.expression}) + 1`,
-                references: x.references
-            })
-        "#;
-
-        // Second macro: addTwo (calls addOne twice)
-        // Note: In a real scenario, this would be handled by the iterative
-        // expansion loop in SourceGraph::process_macros()
-        let add_two_macro = r#"
-            (x) => {
-                const addOne = %ADD_ONE%;
-                const step1 = addOne(x);
-                const step2 = addOne(step1);
-                return step2;
-            }
-        "#
-        .replace("%ADD_ONE%", add_one_macro);
-
-        let arg = Closure {
-            expression: "5".to_string(),
-            references: HashMap::new(),
-        };
-
-        let result = runtime.execute_macro(&add_two_macro, vec![arg]).await.unwrap();
-
-        match result {
-            MacroResult::Simple { closure } => {
-                // Should be ((5) + 1) + 1
-                assert_eq!(closure.expression, "((5) + 1) + 1");
-            }
-            _ => panic!("Expected Simple result"),
-        }
+        let result = runtime.execute_macro(macro_fn, vec![arg1, arg2]).unwrap();
+        assert_eq!(result.expression, "(1) + (2)");
     }
 }
