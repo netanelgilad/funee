@@ -1,4 +1,5 @@
 import { mkdir, removeFile, tmpdir, writeFile } from "host://fs";
+import { printExpression } from "../ast-print.ts";
 import type { Closure } from "../core.ts";
 
 export type DefaultExportFixtureOptions = {
@@ -37,7 +38,7 @@ export const defaultExportFixture = async <T>(
     ([localName, reference]) =>
       `import { ${reference.name} as ${localName} } from ${JSON.stringify(moduleSpecifier(reference.uri))};`,
   );
-  const code = value.code ?? String(value.expression).trim();
+  const code = printExpression(value.expression);
   const moduleSource = [
     ...imports,
     "",

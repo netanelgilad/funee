@@ -382,6 +382,7 @@ const macroScenarios = [
         ]);
         await assertThat(result.status.code, is(0));
         await assertThat(result.stdoutText(), contains("type: object"));
+        await assertThat(result.stdoutText(), contains("expr type: object"));
         await assertThat(result.stdoutText(), contains("AST type: ArrowFunctionExpression"));
       },
       references: new Map(),
@@ -442,6 +443,24 @@ const macroScenarios = [
         await assertThat(
           result.stdoutText(),
           contains("introspection:type=BinaryExpression")
+        );
+      },
+      references: new Map(),
+    } as Closure<() => Promise<unknown>>,
+  }),
+
+  scenario({
+    description:
+      "macro :: closure arguments provide expression AST objects to macros",
+    verify: {
+      expression: async () => {
+        const result = await runFuneeSUT([
+          "tests/fixtures/macro/argument_expression_ast.ts",
+        ]);
+        await assertThat(result.status.code, is(0));
+        await assertThat(
+          result.stdoutText(),
+          contains("argument-expression:object:BinaryExpression")
         );
       },
       references: new Map(),

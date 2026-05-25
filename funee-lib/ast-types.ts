@@ -59,6 +59,7 @@ export type Node =
  */
 export type Expression =
   | Identifier
+  | RawExpression
   | Literal
   | ArrayExpression
   | ObjectExpression
@@ -90,6 +91,16 @@ export interface Identifier extends BaseNode {
   value: string;
   /** Whether this is optional (TypeScript ?) */
   optional?: boolean;
+}
+
+/**
+ * RawExpression is an internal escape hatch used by the macro expander while
+ * bootstrapping AST-to-code lowering. Public macros should prefer structured
+ * expression nodes wherever possible.
+ */
+export interface RawExpression extends BaseNode {
+  type: "RawExpression";
+  code: string;
 }
 
 // ============================================================================

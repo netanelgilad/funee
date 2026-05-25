@@ -1,0 +1,49 @@
+// Preparatory Rust transport plan. This is intentionally not compiled.
+// It exists to keep the fetch-next architecture concrete without touching active code.
+
+// Target resources:
+// - FetchRequestResource: owns the pending HTTP request future.
+// - FetchCancelResource: aborts the request future/body read when closed.
+// - FetchResponseBodyResource: owns the byte stream for response body reads.
+
+// Target ops:
+//
+// #[op2]
+// async fn op_fetch_start(args: FetchStartArgs) -> Result<FetchStartResult, JsErrorBox>;
+//
+// #[op2]
+// async fn op_fetch_send(request_rid: ResourceId) -> Result<FetchSendResult, JsErrorBox>;
+//
+// #[op2]
+// async fn op_fetch_read_response_body(response_body_rid: ResourceId, limit: u32)
+//   -> Result<Option<BufView>, JsErrorBox>;
+//
+// #[op2]
+// fn op_fetch_cancel(cancel_rid: ResourceId) -> Result<(), JsErrorBox>;
+
+// FetchStartArgs:
+// - method: String
+// - url: String
+// - headers: Vec<(String, String)>
+// - has_body: bool
+// - body_bytes: Option<Vec<u8>>
+// - body_resource: Option<ResourceId>
+
+// FetchStartResult:
+// - request_rid: ResourceId
+// - cancel_rid: Option<ResourceId>
+
+// FetchSendResult:
+// - status: u16
+// - status_text: String
+// - headers: Vec<(String, String)>
+// - url: String
+// - response_body_rid: Option<ResourceId>
+// - content_length: Option<u64>
+
+// Implementation notes:
+// - Disable automatic redirects in the HTTP client. JS owns redirects.
+// - Return headers before consuming the response body.
+// - Keep bytes as bytes. Do not stringify chunks.
+// - Prefer reqwest first to reduce dependency churn; use bytes_stream() for body resources.
+// - Move to hyper only if reqwest blocks concrete spec behavior.

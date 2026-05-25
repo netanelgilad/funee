@@ -41,6 +41,7 @@ export { eventually } from "./eventually.ts";
 // Matchers
 export { contains } from "./contains.ts";
 export { matches } from "./matches.ts";
+export { throws, errorInstanceOf, errorMessage } from "./throws.ts";
 export { greaterThan } from "./greaterThan.ts";
 export { lessThan } from "./lessThan.ts";
 export { greaterThanOrEqual } from "./greaterThanOrEqual.ts";

@@ -387,6 +387,9 @@ export {
   assert,
   strictEqual,
   deepEqual,
+  throws,
+  errorInstanceOf,
+  errorMessage,
   // Matchers
   contains,
   matches,

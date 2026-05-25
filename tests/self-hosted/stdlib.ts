@@ -9,6 +9,7 @@
 import {
   // Core types and utilities
   Closure,
+  closure,
   log,
 
   // Assertions
@@ -27,6 +28,9 @@ import {
   assert,
   strictEqual,
   deepEqual,
+  throws,
+  errorInstanceOf,
+  errorMessage,
 
   // Validator
   scenario,
@@ -94,6 +98,23 @@ const assertionScenarios: Array<Scenario> = [
       },
       references: new Map(),
     } as Closure<() => Promise<unknown>>,
+  }),
+
+  scenario({
+    description: "assertions :: throws applies composable assertions to the thrown error",
+    verify: closure(async () => {
+      await assertThat(
+        () => {
+          throw new TypeError("invalid header name");
+        },
+        throws(
+          both(
+            errorInstanceOf(is(TypeError)),
+            errorMessage(is("invalid header name"))
+          )
+        )
+      );
+    }),
   }),
 
   // Negation - not()

@@ -18,8 +18,12 @@ import { closure } from "../../funee-lib/macros/closure.ts";
 import {
   assertThat,
   eventually,
+  errorInstanceOf,
+  errorMessage,
   greaterThan,
   is,
+  throws,
+  both,
 } from "../../funee-lib/assertions/index.ts";
 import { spawnFuneeSUT } from "./_sut.ts";
 
@@ -723,6 +727,23 @@ const fetchApiScenarios = [
       },
       references: new Map(),
     } as Closure<() => Promise<unknown>>,
+  }),
+
+  scenario({
+    description: "fetch api :: Headers rejects invalid header names",
+    verify: closure(async () => {
+      await assertThat(
+        () => {
+          new Headers({ "bad header": "value" });
+        },
+        throws(
+          both(
+            errorInstanceOf(is(TypeError)),
+            errorMessage(is('Invalid header name: "bad header"'))
+          )
+        )
+      );
+    }),
   }),
 
   // Error handling

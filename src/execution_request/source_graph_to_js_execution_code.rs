@@ -13,7 +13,7 @@ use petgraph::{
 };
 use std::collections::HashMap;
 use swc_common::{Mark, GLOBALS};
-use swc_ecma_ast::{CallExpr, Callee, EsVersion, Expr, Module, ModuleItem};
+use swc_ecma_ast::{BlockStmt, BlockStmtOrExpr, CallExpr, Callee, EsVersion, Expr, Lit, Module, ModuleItem, Pat, Stmt};
 use swc_ecma_codegen::{text_writer::JsWriter, Emitter};
 use swc_ecma_parser::{lexer::Lexer, Parser, StringInput, Syntax, TsSyntax};
 use swc_ecma_transforms_base::resolver;
@@ -285,25 +285,26 @@ impl SourceGraph {
                 };
 
                 // Get the expression code
-                let expr_code = if let Expr::Ident(ident) = &*arg.expr {
+                let expr = if let Expr::Ident(ident) = &*arg.expr {
                     let ident_name = ident.sym.to_string();
                     // Look up what this identifier refers to
                     if let Some(target_node) = edge_targets.get(&(source_node, ident_name)) {
                         // Get the definition's expression
                         match &self.graph[*target_node].1 {
-                            Declaration::VarInit(def_expr) => self.expr_to_code(def_expr),
-                            Declaration::FnExpr(fn_expr) => self.expr_to_code(&Expr::Fn(fn_expr.clone())),
-                            Declaration::Expr(def_expr) => self.expr_to_code(def_expr),
-                            _ => self.expr_to_code(&arg.expr),
+                            Declaration::VarInit(def_expr) => def_expr.clone(),
+                            Declaration::FnExpr(fn_expr) => Expr::Fn(fn_expr.clone()),
+                            Declaration::Expr(def_expr) => def_expr.clone(),
+                            _ => *arg.expr.clone(),
                         }
                     } else {
-                        self.expr_to_code(&arg.expr)
+                        *arg.expr.clone()
                     }
                 } else {
-                    self.expr_to_code(&arg.expr)
+                    *arg.expr.clone()
                 };
+                let expr_code = self.expr_to_code(&expr);
                 MacroClosure {
-                    expression: expr_code,
+                    expression: self.expr_to_macro_ast_code(&expr, &expr_code),
                     references,
                 }
             })
@@ -370,6 +371,189 @@ impl SourceGraph {
         let code = String::from_utf8(buf).expect("Invalid UTF-8");
         // Remove trailing semicolon and newline
         code.trim().trim_end_matches(';').to_string()
+    }
+
+    /// Convert an expression AST to the JavaScript object literal exposed to macros.
+    fn expr_to_macro_ast_code(&self, expr: &Expr, code: &str) -> String {
+        let code_literal = serde_json::to_string(code).expect("failed to quote expression code");
+        let fields = match expr {
+            Expr::Bin(bin) => format!(
+                r#"type: "BinaryExpression", operator: {}, left: {}, right: {}"#,
+                serde_json::to_string(&format!("{:?}", bin.op)).expect("failed to quote operator"),
+                self.expr_to_macro_ast_code(&bin.left, &self.expr_to_code(&bin.left)),
+                self.expr_to_macro_ast_code(&bin.right, &self.expr_to_code(&bin.right)),
+            ),
+            Expr::Lit(Lit::Num(num)) => format!(
+                r#"type: "NumericLiteral", value: {}"#,
+                num.value,
+            ),
+            Expr::Lit(Lit::Str(str_lit)) => format!(
+                r#"type: "StringLiteral", value: {}"#,
+                serde_json::to_string(&format!("{:?}", str_lit.value)).expect("failed to quote string literal"),
+            ),
+            Expr::Lit(Lit::Bool(bool_lit)) => format!(
+                r#"type: "BooleanLiteral", value: {}"#,
+                bool_lit.value,
+            ),
+            Expr::Lit(Lit::Null(_)) => r#"type: "NullLiteral""#.to_string(),
+            Expr::Ident(ident) => format!(
+                r#"type: "Identifier", value: {}"#,
+                serde_json::to_string(ident.sym.as_ref()).expect("failed to quote identifier"),
+            ),
+            Expr::Arrow(arrow) => {
+                let params = arrow
+                    .params
+                    .iter()
+                    .map(|param| self.pat_to_macro_ast_code(param, &self.pat_to_code(param)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let body = match &*arrow.body {
+                    BlockStmtOrExpr::BlockStmt(_) => format!(
+                        r#"{{ type: "RawExpression", code: {} }}"#,
+                        serde_json::to_string(&self.arrow_block_body_to_code(arrow.body.as_ref())).expect("failed to quote arrow body"),
+                    ),
+                    BlockStmtOrExpr::Expr(expr) => {
+                        self.expr_to_macro_ast_code(expr, &self.expr_to_code(expr))
+                    }
+                };
+                format!(
+                    r#"type: "ArrowFunctionExpression", params: [{}], body: {}, async: {}"#,
+                    params,
+                    body,
+                    arrow.is_async,
+                )
+            }
+            Expr::Fn(fn_expr) => {
+                let params = fn_expr
+                    .function
+                    .params
+                    .iter()
+                    .map(|param| self.pat_to_macro_ast_code(&param.pat, &self.pat_to_code(&param.pat)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    r#"type: "FunctionExpression", identifier: {}, params: [{}], body: {{ type: "RawExpression", code: {} }}, async: {}, generator: {}"#,
+                    fn_expr.ident.as_ref().map(|ident| format!(r#"{{ type: "Identifier", value: {} }}"#, serde_json::to_string(ident.sym.as_ref()).expect("failed to quote function identifier"))).unwrap_or_else(|| "null".to_string()),
+                    params,
+                    code_literal,
+                    fn_expr.function.is_async,
+                    fn_expr.function.is_generator,
+                )
+            }
+            Expr::Object(_) => format!(
+                r#"type: "RawExpression", code: {}"#,
+                code_literal,
+            ),
+            Expr::Array(_) => format!(
+                r#"type: "RawExpression", code: {}"#,
+                code_literal,
+            ),
+            Expr::Call(call) => {
+                let callee_code = match &call.callee {
+                    Callee::Expr(expr) => self.expr_to_macro_ast_code(expr, &self.expr_to_code(expr)),
+                    _ => format!(r#"{{ type: "RawExpression", code: {} }}"#, serde_json::to_string("undefined").expect("failed to quote callee")),
+                };
+                let args = call
+                    .args
+                    .iter()
+                    .map(|arg| {
+                        let arg_code = self.expr_to_code(&arg.expr);
+                        self.expr_to_macro_ast_code(&arg.expr, &arg_code)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    r#"type: "CallExpression", callee: {}, arguments: [{}]"#,
+                    callee_code,
+                    args,
+                )
+            }
+            Expr::New(new_expr) => {
+                let args = new_expr
+                    .args
+                    .as_ref()
+                    .map(|args| args
+                        .iter()
+                        .map(|arg| {
+                            let arg_code = self.expr_to_code(&arg.expr);
+                            self.expr_to_macro_ast_code(&arg.expr, &arg_code)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "))
+                    .unwrap_or_default();
+                format!(
+                    r#"type: "NewExpression", callee: {}, arguments: [{}]"#,
+                    self.expr_to_macro_ast_code(&new_expr.callee, &self.expr_to_code(&new_expr.callee)),
+                    args,
+                )
+            }
+            Expr::Member(member) => format!(
+                r#"type: "MemberExpression", object: {{ type: "RawExpression", code: {} }}, property: {{ type: "RawExpression", code: {} }}, computed: {}"#,
+                serde_json::to_string(&self.expr_to_code(&member.obj)).expect("failed to quote member object"),
+                serde_json::to_string(&self.member_prop_to_code(&member.prop)).expect("failed to quote member property"),
+                matches!(member.prop, swc_ecma_ast::MemberProp::Computed(_)),
+            ),
+            _ => r#"type: "Expression""#.to_string(),
+        };
+
+        format!(
+            r#"{{ {fields}, code: {code_literal}, toString() {{ return this.code; }} }}"#,
+        )
+    }
+
+    fn pat_to_macro_ast_code(&self, pat: &Pat, code: &str) -> String {
+        match pat {
+            Pat::Ident(ident) => format!(
+                r#"{{ type: "Identifier", value: {}, toString() {{ return this.value; }} }}"#,
+                serde_json::to_string(ident.id.sym.as_ref()).expect("failed to quote identifier pattern"),
+            ),
+            _ => format!(
+                r#"{{ type: "RawExpression", code: {}, toString() {{ return this.code; }} }}"#,
+                serde_json::to_string(code).expect("failed to quote pattern code"),
+            ),
+        }
+    }
+
+    fn pat_to_code(&self, pat: &Pat) -> String {
+        match pat {
+            Pat::Ident(ident) => ident.id.sym.as_ref().to_string(),
+            _ => "_".to_string(),
+        }
+    }
+
+    fn arrow_block_body_to_code(&self, body: &BlockStmtOrExpr) -> String {
+        match body {
+            BlockStmtOrExpr::BlockStmt(block) => self.block_to_code(block),
+            BlockStmtOrExpr::Expr(expr) => self.expr_to_code(expr),
+        }
+    }
+
+    fn block_to_code(&self, block: &BlockStmt) -> String {
+        let mut buf = vec![];
+        {
+            let wr = JsWriter::new(self.source_map.clone(), "\n", &mut buf, None);
+            let mut emitter = Emitter {
+                cfg: swc_ecma_codegen::Config::default(),
+                cm: self.source_map.clone(),
+                comments: None,
+                wr: Box::new(wr),
+            };
+            let module = Module {
+                body: vec![ModuleItem::Stmt(Stmt::Block(block.clone()))],
+                shebang: None,
+                span: Default::default(),
+            };
+            emitter.emit_module(&module).unwrap();
+        }
+        String::from_utf8(buf).expect("Invalid UTF-8").trim().to_string()
+    }
+
+    fn member_prop_to_code(&self, prop: &swc_ecma_ast::MemberProp) -> String {
+        match prop {
+            swc_ecma_ast::MemberProp::Ident(ident) => ident.sym.as_ref().to_string(),
+            swc_ecma_ast::MemberProp::PrivateName(name) => format!("#{}", name.name.as_ref()),
+            swc_ecma_ast::MemberProp::Computed(computed) => self.expr_to_code(&computed.expr),
+        }
     }
 
     /// Parse a JavaScript expression string back to AST

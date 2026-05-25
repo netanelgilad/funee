@@ -56,7 +56,7 @@ fn is_js_global(name: &str) -> bool {
         | "console"
         // Web APIs commonly available
         | "fetch" | "Request" | "Response" | "Headers" | "URL" | "URLSearchParams"
-        | "FormData" | "Blob" | "File" | "FileReader"
+        | "FormData" | "Blob" | "File" | "FileReader" | "ReadableStream"
         | "TextEncoder" | "TextDecoder"
         | "AbortController" | "AbortSignal"
         | "Event" | "EventTarget" | "CustomEvent"

@@ -1,3 +1,5 @@
+import type { Expression } from "./ast-types.ts";
+
 /**
  * funee - Core Runtime Library
  * 
@@ -28,8 +30,9 @@ export interface Closure<T> {
    * At runtime, this is a serialized AST structure.
    * At bundle time, this is the actual SWC/Babel AST node.
    */
-  expression: any;  // AST node (type depends on AST library used)
+  expression: Expression;
   code?: string;
+  value?: T;
   
   /**
    * Map of external references used in the expression.
@@ -154,10 +157,12 @@ export const createMacro = <T, R>(
  * ```
  */
 export const Closure = <T>(data: {
-  expression: any;
+  expression: Expression;
+  value?: T;
   references: any;
 }): Closure<T> => ({
   expression: data.expression,
+  value: data.value,
   // Handle both Map and plain object formats for references
   references: data.references instanceof Map
     ? data.references

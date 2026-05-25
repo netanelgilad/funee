@@ -118,6 +118,44 @@ const TEXT_BOOTSTRAP: &str = r#"
 /// Bootstrap JavaScript that sets up web-standard fetch API (Headers, Response, fetch)
 const FETCH_BOOTSTRAP: &str = r#"
 (() => {
+    globalThis.ReadableStream = class ReadableStream {
+            constructor(source) {
+                this._chunks = [];
+                this._closed = false;
+                this._waiting = [];
+                const controller = {
+                    enqueue: (chunk) => {
+                        if (this._waiting.length > 0) {
+                            this._waiting.shift()({ done: false, value: chunk });
+                        } else {
+                            this._chunks.push(chunk);
+                        }
+                    },
+                    close: () => {
+                        this._closed = true;
+                        while (this._waiting.length > 0) {
+                            this._waiting.shift()({ done: true, value: undefined });
+                        }
+                    }
+                };
+                if (source && source.start) Promise.resolve(source.start(controller)).catch(() => controller.close());
+            }
+
+            getReader() {
+                return {
+                    read: () => {
+                        if (this._chunks.length > 0) {
+                            return Promise.resolve({ done: false, value: this._chunks.shift() });
+                        }
+                        if (this._closed) {
+                            return Promise.resolve({ done: true, value: undefined });
+                        }
+                        return new Promise((resolve) => this._waiting.push(resolve));
+                    }
+                };
+            }
+    };
+
     // ========================================================================
     // URL class - Web-standard URL implementation
     // ========================================================================
@@ -271,6 +309,9 @@ const FETCH_BOOTSTRAP: &str = r#"
         // Helper: normalize header name (lowercase)
         const normalizeName = (name) => {
             if (typeof name !== 'string') throw new TypeError('Header name must be a string');
+            if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+                throw new TypeError(`Invalid header name: "${name}"`);
+            }
             return name.toLowerCase();
         };
         
@@ -379,7 +420,8 @@ const FETCH_BOOTSTRAP: &str = r#"
         const _url = _init.url || '';
         const _redirected = _init.redirected || false;
         
-        let _body = body !== undefined && body !== null ? String(body) : null;
+        let _body = body !== undefined && body !== null && !(body && typeof body.getReader === 'function') ? String(body) : null;
+        let _streamBody = body && typeof body.getReader === 'function' ? body : null;
         let _bodyUsed = false;
         
         // Read-only properties
@@ -391,7 +433,19 @@ const FETCH_BOOTSTRAP: &str = r#"
             url: { get: () => _url, enumerable: true },
             redirected: { get: () => _redirected, enumerable: true },
             type: { get: () => 'basic', enumerable: true },
-            bodyUsed: { get: () => _bodyUsed, enumerable: true }
+            bodyUsed: { get: () => _bodyUsed, enumerable: true },
+            body: { get: () => {
+                if (_streamBody) return _streamBody;
+                if (globalThis.ReadableStream) {
+                    return new ReadableStream({
+                        start(controller) {
+                            if (_body !== null) controller.enqueue(new TextEncoder().encode(_body));
+                            controller.close();
+                        }
+                    });
+                }
+                return null;
+            }, enumerable: true }
         });
         
         // Helper to consume body
@@ -402,37 +456,54 @@ const FETCH_BOOTSTRAP: &str = r#"
             _bodyUsed = true;
             return _body;
         };
+
+        const consumeStream = async () => {
+            if (_bodyUsed) {
+                throw new TypeError('Body has already been consumed');
+            }
+            _bodyUsed = true;
+            if (!_streamBody) return _body;
+            const reader = _streamBody.getReader();
+            const decoder = new TextDecoder();
+            let text = '';
+            while (true) {
+                const chunk = await reader.read();
+                if (chunk.done) break;
+                text += typeof chunk.value === 'string' ? chunk.value : decoder.decode(chunk.value);
+            }
+            return text;
+        };
         
         // text() - get body as string
         this.text = async () => {
-            const body = consumeBody();
+            const body = await consumeStream();
             return body || '';
         };
         
         // json() - parse body as JSON
         this.json = async () => {
-            const body = consumeBody();
+            const body = await consumeStream();
             if (!body) throw new SyntaxError('Unexpected end of JSON input');
             return JSON.parse(body);
         };
         
         // arrayBuffer() - get body as ArrayBuffer
         this.arrayBuffer = async () => {
-            const body = consumeBody();
+            const body = await consumeStream();
             const encoder = new TextEncoder();
             return encoder.encode(body || '').buffer;
         };
         
         // bytes() - get body as Uint8Array
         this.bytes = async () => {
-            const body = consumeBody();
+            const body = await consumeStream();
             const encoder = new TextEncoder();
             return encoder.encode(body || '');
         };
         
         // blob() - get body as Blob-like object
         this.blob = async () => {
-            const body = consumeBody();
+            const body = await consumeStream();
             const data = new TextEncoder().encode(body || '');
             return {
                 size: data.length,
@@ -447,7 +518,7 @@ const FETCH_BOOTSTRAP: &str = r#"
             if (_bodyUsed) {
                 throw new TypeError('Cannot clone a Response whose body has been consumed');
             }
-            return new Response(_body, {
+            return new Response(_streamBody || _body, {
                 status: _status,
                 statusText: _statusText,
                 headers: new Headers(_headers),
@@ -557,7 +628,21 @@ const FETCH_BOOTSTRAP: &str = r#"
         }
         
         // Build Response object
-        return new Response(result.body, {
+        const responseBody = result.bodyStreamId
+            ? {
+                getReader() {
+                    return {
+                        read: async () => {
+                            const chunk = JSON.parse(await Deno.core.ops.op_fetchReadChunk(result.bodyStreamId));
+                            if (chunk.done) return { done: true, value: undefined };
+                            return { done: false, value: new TextEncoder().encode(chunk.chunk) };
+                        }
+                    };
+                }
+            }
+            : result.body;
+
+        return new Response(responseBody, {
             status: result.status,
             statusText: result.statusText,
             headers: result.headers,
@@ -646,7 +731,27 @@ const SERVER_BOOTSTRAP: &str = r#"
         
         // Get body (may have already been read for cloned responses)
         let body = "";
-        if (!response.bodyUsed) {
+        let chunks = null;
+        if (!response.bodyUsed && response.body && typeof response.body.getReader === 'function') {
+            const streamId = Number(await Deno.core.ops.op_serverRespondStreamStart(
+                serverId,
+                requestId,
+                response.status,
+                JSON.stringify(headersObj)
+            ));
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            while (true) {
+                const chunk = await reader.read();
+                if (chunk.done) break;
+                await Deno.core.ops.op_serverRespondStreamChunk(
+                    streamId,
+                    typeof chunk.value === 'string' ? chunk.value : decoder.decode(chunk.value)
+                );
+            }
+            await Deno.core.ops.op_serverRespondStreamEnd(streamId);
+            return;
+        } else if (!response.bodyUsed) {
             try {
                 body = await response.text();
             } catch (e) {
@@ -659,7 +764,8 @@ const SERVER_BOOTSTRAP: &str = r#"
             requestId,
             response.status,
             JSON.stringify(headersObj),
-            body
+            body,
+            chunks ? JSON.stringify(chunks) : ""
         );
     }
     

@@ -11,7 +11,7 @@ use execution_request::ExecutionRequest;
 use funee_identifier::FuneeIdentifier;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, env, fs, path::Path, sync::{Arc, Mutex, LazyLock}};
+use std::{collections::HashMap, env, fs, path::Path, pin::Pin, sync::{Arc, Mutex, LazyLock}};
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher, EventKind};
 use swc_common::SyntaxContext;
 use swc_ecma_ast::{CallExpr, Callee, Expr, Ident};
@@ -346,6 +346,10 @@ fn op_httpFetch(
 /// Host function: Async HTTP fetch (web-standard fetch implementation)
 /// Takes method, URL, headers (as JSON string), optional body, and follow_redirects flag
 /// Returns a JSON string with { status, statusText, headers, body, url, redirected }
+type FetchBodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+static FETCH_STREAMS: LazyLock<Mutex<HashMap<u32, FetchBodyStream>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_FETCH_STREAM_ID: LazyLock<Mutex<u32>> = LazyLock::new(|| Mutex::new(1));
+
 #[op2]
 #[string]
 async fn op_fetch(
@@ -403,20 +407,50 @@ async fn op_fetch(
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
     
-    let response_body = response.text().await
-        .map_err(|e| JsErrorBox::generic(format!("Failed to read response body: {}", e)))?;
+    let stream_id = {
+        let mut id = NEXT_FETCH_STREAM_ID.lock().unwrap();
+        let current = *id;
+        *id += 1;
+        current
+    };
+    FETCH_STREAMS.lock().unwrap().insert(stream_id, Box::pin(response.bytes_stream()));
     
     // Build response JSON
     let result = serde_json::json!({
         "status": status,
         "statusText": status_text,
         "headers": response_headers,
-        "body": response_body,
+        "bodyStreamId": stream_id,
         "url": final_url,
         "redirected": redirected
     });
     
     Ok(result.to_string())
+}
+
+#[op2]
+#[string]
+async fn op_fetchReadChunk(stream_id: u32) -> Result<String, JsErrorBox> {
+    let stream = {
+        let mut streams = FETCH_STREAMS.lock().unwrap();
+        streams.remove(&stream_id)
+    };
+
+    let Some(mut stream) = stream else {
+        return Ok(serde_json::json!({ "done": true }).to_string());
+    };
+
+    match stream.next().await {
+        Some(Ok(chunk)) => {
+            FETCH_STREAMS.lock().unwrap().insert(stream_id, stream);
+            Ok(serde_json::json!({
+                "done": false,
+                "chunk": String::from_utf8_lossy(&chunk).to_string()
+            }).to_string())
+        }
+        Some(Err(error)) => Err(JsErrorBox::generic(format!("Failed to read response body: {}", error))),
+        None => Ok(serde_json::json!({ "done": true }).to_string()),
+    }
 }
 
 // ============================================================================
@@ -834,14 +868,17 @@ fn signal_name(signal: i32) -> String {
 // HTTP Server Host Functions
 // ============================================================================
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
-use hyper::{Request as HyperRequest, Response as HyperResponse, body::Incoming, server::conn::http1, Method, StatusCode};
+use hyper::{Request as HyperRequest, Response as HyperResponse, body::{Frame, Incoming}, server::conn::http1, Method, StatusCode};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use bytes::Bytes;
+use tokio_stream::iter;
+use futures_util::{Stream, StreamExt as FuturesStreamExt};
 
 /// Request info sent to JavaScript
 #[derive(Serialize, Clone)]
@@ -856,7 +893,7 @@ struct ServerRequestInfo {
 /// Pending request awaiting response
 struct PendingRequest {
     body: Option<String>,
-    response_sender: oneshot::Sender<HyperResponse<Full<Bytes>>>,
+    response_sender: oneshot::Sender<HyperResponse<BoxBody<Bytes, Infallible>>>,
 }
 
 /// Server state
@@ -874,6 +911,8 @@ struct HttpServerState {
 static SERVERS: LazyLock<Mutex<HashMap<u32, HttpServerState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_SERVER_ID: LazyLock<Mutex<u32>> = LazyLock::new(|| Mutex::new(1));
 static NEXT_REQUEST_ID: LazyLock<Mutex<u32>> = LazyLock::new(|| Mutex::new(1));
+static RESPONSE_STREAMS: LazyLock<Mutex<HashMap<u32, mpsc::Sender<Result<Frame<Bytes>, Infallible>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_RESPONSE_STREAM_ID: LazyLock<Mutex<u32>> = LazyLock::new(|| Mutex::new(1));
 
 /// Storage for request bodies (shared between server task and ops)
 static REQUEST_BODIES: LazyLock<Mutex<HashMap<u32, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -1000,7 +1039,7 @@ fn op_serverStart(port: u32, #[string] hostname: &str) -> Result<String, JsError
                                         if tx.send((info, pending)).await.is_err() {
                                             return Ok::<_, hyper::Error>(HyperResponse::builder()
                                                 .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                                .body(Full::new(Bytes::from("Server shutting down")))
+                                                .body(Full::new(Bytes::from("Server shutting down")).boxed())
                                                 .unwrap());
                                         }
                                         
@@ -1009,7 +1048,7 @@ fn op_serverStart(port: u32, #[string] hostname: &str) -> Result<String, JsError
                                             Ok(response) => Ok(response),
                                             Err(_) => Ok(HyperResponse::builder()
                                                 .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                                .body(Full::new(Bytes::from("Request dropped")))
+                                                .body(Full::new(Bytes::from("Request dropped")).boxed())
                                                 .unwrap()),
                                         }
                                     }
@@ -1149,6 +1188,7 @@ async fn op_serverRespond(
     status: u32,
     #[string] headers_json: String,
     #[string] body: String,
+    #[string] chunks_json: String,
 ) -> Result<(), JsErrorBox> {
     // Get the pending request
     let pending = {
@@ -1177,8 +1217,19 @@ async fn op_serverRespond(
         response_builder = response_builder.header(&name, &value);
     }
     
+    let response_body: BoxBody<Bytes, Infallible> = if chunks_json.is_empty() {
+        Full::new(Bytes::from(body)).boxed()
+    } else {
+        let chunks: Vec<String> = serde_json::from_str(&chunks_json)
+            .map_err(|e| JsErrorBox::generic(format!("Invalid chunks JSON: {}", e)))?;
+        let stream = iter(chunks.into_iter().map(|chunk| {
+            Ok::<Frame<Bytes>, Infallible>(Frame::data(Bytes::from(chunk)))
+        }));
+        BodyExt::boxed(StreamBody::new(stream))
+    };
+
     let response = response_builder
-        .body(Full::new(Bytes::from(body)))
+        .body(response_body)
         .map_err(|e| JsErrorBox::generic(format!("Failed to build response: {}", e)))?;
     
     // Send response
@@ -1187,6 +1238,75 @@ async fn op_serverRespond(
     // Clean up body storage
     REQUEST_BODIES.lock().unwrap().remove(&request_id);
     
+    Ok(())
+}
+
+#[op2]
+#[string]
+async fn op_serverRespondStreamStart(
+    server_id: u32,
+    request_id: u32,
+    status: u32,
+    #[string] headers_json: String,
+) -> Result<String, JsErrorBox> {
+    let pending = {
+        let mut servers = SERVERS.lock().unwrap();
+        if let Some(state) = servers.get_mut(&server_id) {
+            state.pending_requests.remove(&request_id)
+        } else {
+            None
+        }
+    };
+
+    let pending = pending
+        .ok_or_else(|| JsErrorBox::generic(format!("Request {} not found", request_id)))?;
+
+    let headers: HashMap<String, String> = serde_json::from_str(&headers_json)
+        .map_err(|e| JsErrorBox::generic(format!("Invalid headers JSON: {}", e)))?;
+    let status_code = StatusCode::from_u16(status as u16)
+        .map_err(|e| JsErrorBox::generic(format!("Invalid status code: {}", e)))?;
+
+    let mut response_builder = HyperResponse::builder().status(status_code);
+    for (name, value) in headers {
+        response_builder = response_builder.header(&name, &value);
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(16);
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let response = response_builder
+        .body(BodyExt::boxed(StreamBody::new(stream)))
+        .map_err(|e| JsErrorBox::generic(format!("Failed to build response: {}", e)))?;
+    let _ = pending.response_sender.send(response);
+
+    let stream_id = {
+        let mut id = NEXT_RESPONSE_STREAM_ID.lock().unwrap();
+        let current = *id;
+        *id += 1;
+        current
+    };
+    RESPONSE_STREAMS.lock().unwrap().insert(stream_id, tx);
+    REQUEST_BODIES.lock().unwrap().remove(&request_id);
+
+    Ok(stream_id.to_string())
+}
+
+#[op2]
+async fn op_serverRespondStreamChunk(
+    stream_id: u32,
+    #[string] chunk: String,
+) -> Result<(), JsErrorBox> {
+    let sender = RESPONSE_STREAMS.lock().unwrap().get(&stream_id).cloned();
+    let Some(sender) = sender else {
+        return Err(JsErrorBox::generic(format!("Response stream {} not found", stream_id)));
+    };
+    sender.send(Ok(Frame::data(Bytes::from(chunk)))).await
+        .map_err(|e| JsErrorBox::generic(format!("Failed to send response stream chunk: {}", e)))?;
+    Ok(())
+}
+
+#[op2]
+async fn op_serverRespondStreamEnd(stream_id: u32) -> Result<(), JsErrorBox> {
+    RESPONSE_STREAMS.lock().unwrap().remove(&stream_id);
     Ok(())
 }
 
@@ -1415,6 +1535,13 @@ fn main() -> Result<(), AnyError> {
             },
             op_fetch(),
         ),
+        (
+            FuneeIdentifier {
+                name: "fetchReadChunk".to_string(),
+                uri: "funee:internal".to_string(),
+            },
+            op_fetchReadChunk(),
+        ),
         // OS host functions
         (
             FuneeIdentifier {
@@ -1509,6 +1636,27 @@ fn main() -> Result<(), AnyError> {
                 uri: "funee:internal".to_string(),
             },
             op_serverRespond(),
+        ),
+        (
+            FuneeIdentifier {
+                name: "serverRespondStreamStart".to_string(),
+                uri: "funee:internal".to_string(),
+            },
+            op_serverRespondStreamStart(),
+        ),
+        (
+            FuneeIdentifier {
+                name: "serverRespondStreamChunk".to_string(),
+                uri: "funee:internal".to_string(),
+            },
+            op_serverRespondStreamChunk(),
+        ),
+        (
+            FuneeIdentifier {
+                name: "serverRespondStreamEnd".to_string(),
+                uri: "funee:internal".to_string(),
+            },
+            op_serverRespondStreamEnd(),
         ),
         (
             FuneeIdentifier {

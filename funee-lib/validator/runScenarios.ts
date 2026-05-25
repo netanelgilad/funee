@@ -80,8 +80,9 @@ export const runScenarios = async (
     logger(`🏃 ${scenario.description}`);
 
     try {
-      // Execute the verify function from the closure
-      const verifyFn = scenario.verify.expression;
+      // Execute the verify function from the closure. Macro-expanded closures
+      // keep `expression` as AST data and preserve the runtime value separately.
+      const verifyFn = scenario.verify.value ?? scenario.verify.expression;
       await verifyFn();
 
       logger(`✅  ${scenario.description}`);

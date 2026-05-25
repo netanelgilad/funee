@@ -24,17 +24,69 @@ import { createMacro } from "../core.ts";
 export const closure = createMacro(<T>(nodeClosure: Closure<T>): Closure<Closure<T>> => {
   // nodeClosure.expression is a CODE STRING like "(a, b) => a + b"
   // We need to determine the AST type from the code
-  const code = String(nodeClosure.expression).trim();
+  const capturedExpression = nodeClosure.expression;
+  const code = String(capturedExpression).trim();
+
+  const identifier = (value: string) => ({ type: "Identifier", value });
+  const stringLiteral = (value: string) => ({ type: "StringLiteral", value });
+  const rawExpression = (value: string) => ({ type: "RawExpression", code: value });
+  const property = (key: string, value: unknown) => ({
+    type: "KeyValueProperty",
+    key: identifier(key),
+    value,
+  });
+  const objectExpression = (properties: unknown[]) => ({
+    type: "ObjectExpression",
+    properties,
+  });
+  const arrayExpression = (elements: unknown[]) => ({
+    type: "ArrayExpression",
+    elements,
+  });
+  const newExpression = (callee: unknown, args: unknown[]) => ({
+    type: "NewExpression",
+    callee,
+    arguments: args,
+  });
+  const toAST = (value: unknown): unknown => {
+    if (value === null) {
+      return { type: "NullLiteral" };
+    }
+    if (Array.isArray(value)) {
+      return arrayExpression(value.map(toAST));
+    }
+    if (typeof value === "object") {
+      return objectExpression(
+        Object.entries(value as Record<string, unknown>)
+          .filter(([, entryValue]) => typeof entryValue !== "function" && entryValue !== undefined)
+          .map(([key, entryValue]) => property(key, toAST(entryValue))),
+      );
+    }
+    if (typeof value === "string") {
+      return stringLiteral(value);
+    }
+    if (typeof value === "number") {
+      return { type: "NumericLiteral", value };
+    }
+    if (typeof value === "boolean") {
+      return { type: "BooleanLiteral", value };
+    }
+    throw new Error(`Cannot convert ${typeof value} to AST literal`);
+  };
   
-  // Build the references array entries as code
+  // Build the references array entries as AST
   const refsEntries = Array.from(nodeClosure.references.entries()).map(
-    ([localName, canonicalName]) => 
-      `[${JSON.stringify(localName)}, { uri: ${JSON.stringify(canonicalName.uri)}, name: ${JSON.stringify(canonicalName.name)} }]`
+    ([localName, canonicalName]) =>
+      arrayExpression([
+        stringLiteral(localName),
+        objectExpression([
+          property("uri", stringLiteral(canonicalName.uri)),
+          property("name", stringLiteral(canonicalName.name)),
+        ]),
+      ]),
   );
-  
-  const refsCode = refsEntries.length > 0 
-    ? `new Map([${refsEntries.join(", ")}])`
-    : "new Map()";
+
+  const refsExpression = newExpression(identifier("Map"), [arrayExpression(refsEntries)]);
 
   let escapedCode = "";
   let quote: string | undefined;
@@ -65,17 +117,27 @@ export const closure = createMacro(<T>(nodeClosure: Closure<T>): Closure<Closure
     }
   }
 
-  const expressionCode = code.includes("=>") || code.startsWith("function") ||
-      code.startsWith("async function")
-    ? `Object.assign(${escapedCode}, { type: "ArrowFunctionExpression" })`
-    : escapedCode;
+  const isFunctionExpression = code.includes("=>") || code.startsWith("function") ||
+      code.startsWith("async function");
+  const expressionAst = typeof capturedExpression === "object"
+    ? toAST(capturedExpression)
+    : rawExpression(escapedCode);
 
-  // Build a runtime Closure object. Validator scenarios execute expression directly,
-  // while fixtures use `code` to write the original source into generated modules.
-  const resultCode = `({ expression: ${expressionCode}, code: ${JSON.stringify(code)}, references: ${refsCode} })`;
+  const resultProperties = [
+    property("expression", expressionAst),
+    property("code", stringLiteral(code)),
+    property("references", refsExpression),
+  ];
+
+  if (isFunctionExpression) {
+    resultProperties.splice(2, 0, property("value", rawExpression(escapedCode)));
+  }
+
+  // Build the AST for the runtime Closure object.
+  const resultExpression = objectExpression(resultProperties);
 
   return {
-    expression: resultCode,
+    expression: resultExpression,
     references: new Map<string, CanonicalName>(),
   };
 });

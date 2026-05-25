@@ -1,8 +1,11 @@
 /// <reference path="../../funee-lib/host/process.d.ts" />
 
-import { exists } from "host://fs";
+import { exists, readFile } from "host://fs";
 import { log } from "host://console";
 import { fetch } from "host://http";
+import { printExpression, printStatement } from "../../funee-lib/ast-print.ts";
+import type { Closure } from "../../funee-lib/core.ts";
+import { defaultExportFixture } from "../../funee-lib/fixtures/default-export.ts";
 import { scenario, runScenarios } from "../../funee-lib/validator/index.ts";
 import { closure } from "../../funee-lib/macros/closure.ts";
 import { assertThat, is, otherwise } from "../../funee-lib/assertions/index.ts";
@@ -112,6 +115,91 @@ const scenarios = [
       }
 
       await assertThat(exists(replacementsPath), is(false));
+    }),
+  }),
+  scenario({
+    description: "fixtures :: default export fixture prints expression AST",
+    verify: closure(async () => {
+      const astOnlyClosure = {
+        expression: { type: "StringLiteral", value: "from ast expression" },
+        references: new Map(),
+      } as Closure<string>;
+
+      await using fixture = await defaultExportFixture(astOnlyClosure);
+      const sourceResult = JSON.parse(readFile(fixture.path)) as {
+        type: "ok";
+        value: string;
+      };
+
+      await assertThat(
+        sourceResult.value,
+        is('\nexport default "from ast expression";\n'),
+      );
+    }),
+  }),
+  scenario({
+    description: "ast printer :: prints structured expressions and statements",
+    verify: closure(async () => {
+      const objectExpression = {
+        type: "ObjectExpression",
+        properties: [
+          {
+            type: "KeyValueProperty",
+            key: { type: "Identifier", value: "items" },
+            value: {
+              type: "ArrayExpression",
+              elements: [
+                { type: "NumericLiteral", value: 1 },
+                {
+                  type: "BinaryExpression",
+                  operator: "+",
+                  left: { type: "NumericLiteral", value: 2 },
+                  right: {
+                    type: "BinaryExpression",
+                    operator: "*",
+                    left: { type: "NumericLiteral", value: 3 },
+                    right: { type: "NumericLiteral", value: 4 },
+                  },
+                },
+              ],
+            },
+          },
+          {
+            type: "KeyValueProperty",
+            key: { type: "Identifier", value: "run" },
+            value: {
+              type: "ArrowFunctionExpression",
+              params: [{ type: "Identifier", value: "x" }],
+              body: {
+                type: "CallExpression",
+                callee: {
+                  type: "MemberExpression",
+                  object: { type: "Identifier", value: "console" },
+                  property: { type: "Identifier", value: "log" },
+                },
+                arguments: [{ type: "Identifier", value: "x" }],
+              },
+            },
+          },
+        ],
+      } as any;
+
+      await assertThat(
+        printExpression(objectExpression),
+        is("{ items: [1, 2 + 3 * 4], run: x => console.log(x) }"),
+      );
+
+      await assertThat(
+        printStatement({
+          type: "IfStatement",
+          test: { type: "Identifier", value: "ok" },
+          consequent: {
+            type: "BlockStatement",
+            stmts: [{ type: "ReturnStatement", argument: objectExpression }],
+          },
+        } as any),
+        is("if (ok) {\n  return { items: [1, 2 + 3 * 4], run: x => console.log(x) };\n}"),
+      );
     }),
   }),
   scenario({

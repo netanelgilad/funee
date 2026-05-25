@@ -4,10 +4,10 @@
 use deno_core::{error::AnyError, op2, serde_json, FastString, JsRuntime, OpState, RuntimeOptions};
 use std::collections::HashMap;
 
-/// A closure = expression code + its out-of-scope references
+/// A closure = expression AST object literal + its out-of-scope references
 #[derive(Debug, Clone)]
 pub struct MacroClosure {
-    /// JS code representation of the expression
+    /// JS object literal representation of the expression AST
     pub expression: String,
     /// Map of local name -> (uri, export_name)
     pub references: HashMap<String, (String, String)>,
@@ -76,8 +76,8 @@ impl MacroRuntime {
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
-                    r#"{{ expression: `{}`, references: new Map([{}]) }}"#,
-                    arg.expression.replace('`', "\\`").replace('$', "\\$"),
+                    r#"{{ expression: {}, references: new Map([{}]) }}"#,
+                    arg.expression,
                     refs_entries
                 )
             })
@@ -105,6 +105,56 @@ impl MacroRuntime {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let ast_to_code_code = r#"
+            const __funee_ast_to_code = (node) => {
+                if (typeof node === "string") return node;
+                if (!node || typeof node !== "object") {
+                    throw new Error("Invalid macro expression AST");
+                }
+
+                const propKey = (key) => {
+                    if (key.type === "Identifier") return key.value ?? key.name;
+                    return __funee_ast_to_code(key);
+                };
+
+                switch (node.type) {
+                    case "RawExpression":
+                        return node.code;
+                    case "Identifier":
+                        return node.value ?? node.name;
+                    case "StringLiteral":
+                        return JSON.stringify(node.value);
+                    case "NumericLiteral":
+                        return String(node.value);
+                    case "BooleanLiteral":
+                        return node.value ? "true" : "false";
+                    case "NullLiteral":
+                        return "null";
+                    case "ArrayExpression":
+                        return `[${(node.elements ?? []).map((element) => element === null ? "" : __funee_ast_to_code(element)).join(", ")}]`;
+                    case "ObjectExpression":
+                        return `({ ${(node.properties ?? []).map((property) => {
+                            if (property.type === "SpreadElement") {
+                                return `...${__funee_ast_to_code(property.argument)}`;
+                            }
+                            return `${propKey(property.key)}: ${__funee_ast_to_code(property.value)}`;
+                        }).join(", ")} })`;
+                    case "CallExpression":
+                        return `${__funee_ast_to_code(node.callee)}(${(node.arguments ?? []).map(__funee_ast_to_code).join(", ")})`;
+                    case "NewExpression":
+                        return `new ${__funee_ast_to_code(node.callee)}(${(node.arguments ?? []).map(__funee_ast_to_code).join(", ")})`;
+                    case "MemberExpression":
+                        return node.computed
+                            ? `${__funee_ast_to_code(node.object)}[${__funee_ast_to_code(node.property)}]`
+                            : `${__funee_ast_to_code(node.object)}.${propKey(node.property)}`;
+                    case "ParenthesizedExpression":
+                        return `(${__funee_ast_to_code(node.expression)})`;
+                    default:
+                        throw new Error(`Unsupported macro expression AST node: ${node.type}`);
+                }
+            };
+        "#;
+
         // Execute the macro and send result back via op
         let code = format!(
             r#"
@@ -127,11 +177,14 @@ impl MacroRuntime {
                 }};
             }})();
             const __macro_args = [{args_code}];
-            
+             
             const __macro_result = __macro_fn(...__macro_args);
-            // Serialize and send result back to Rust
+            {ast_to_code_code}
+
+            // Serialize and send result back to Rust. Macro authors return AST objects;
+            // the expander lowers them to source only at this boundary.
             const __result_json = JSON.stringify({{
-                expression: __macro_result.expression,
+                expression: __funee_ast_to_code(__macro_result.expression),
                 references: Object.fromEntries(__macro_result.references || new Map())
             }});
             Deno.core.ops.op_set_macro_result(__result_json);
