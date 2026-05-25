@@ -1,8 +1,8 @@
 class Funee < Formula
   desc "Rust-based TypeScript runtime with macros, HTTP imports, and tree-shaking"
-  homepage "https://github.com/offloadmywork/funee"
-  url "https://github.com/offloadmywork/funee/archive/refs/tags/v0.1.1.tar.gz"
-  sha256 "c594b1788b9f16ee81fe7dafefd417ee68925d01623e6741b5630c947ccfcf8e"
+  homepage "https://github.com/netanelgilad/funee"
+  url "https://github.com/netanelgilad/funee/archive/refs/tags/v0.1.2.tar.gz"
+  sha256 "b22fbe531ae25135ee4e111ce96de1ef0a668c97a4e5ee0fe6427d4dc86f806f"
   license "MIT"
 
   depends_on "rust" => :build
